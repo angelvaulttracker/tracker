@@ -7040,3 +7040,15 @@ body.wishlist-active.wishlist-immersed .app-header {
 }
 /* Replacing shelf cards must not re-anchor the page to a different figure. */
 .collected-panel #collected-grid { overflow-anchor: none; }
+
+/* Figure buttons retain the artwork layout and have a visible keyboard focus. */
+button.collected-minimal-figure, button.collected-shelf-figure {
+  border: 0; background: transparent; cursor: pointer; color: inherit; font: inherit;
+}
+button.collected-minimal-figure:focus-visible, button.collected-shelf-figure:focus-visible {
+  outline: 3px solid var(--sage-deep); outline-offset: 4px; border-radius: 16px;
+}
+.tracker-load-more { grid-column: 1 / -1; justify-self: center; margin: 20px; }
+
+.collected-detail-actions { display: grid; align-content: start; gap: 12px; padding: 16px; }
+.collected-detail-actions .collected-quantity-row { justify-content: space-between; }

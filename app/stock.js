@@ -1,4 +1,12 @@
-const STOCK_STORAGE_KEY = "sonny-stock-shelf-local-v2";
+const STOCK_STORAGE_KEY = window.SONNY_STOCK_STORE.KEY;
+let stockProfileSession = null;
+function getStockProfileSession() {
+  if (!stockAuthState.user || !stockAuthState.client) throw new Error("Sign in before syncing.");
+  if (!stockProfileSession || stockProfileSession.user.id !== stockAuthState.user.id) {
+    stockProfileSession = new window.SONNY_SAFE_SYNC.ProfileSession(stockAuthState.client, stockAuthState.user);
+  }
+  return stockProfileSession;
+}
 const STOCK_STORAGE_MIRROR_KEY = "sonny-stock-shelf-local-mirror-v2";
 const LEGACY_SHARED_STOCK_STORAGE_KEY = "sonny-stock-shelf-v1";
 const FUND_STORAGE_KEY = "sonny-fund-v1";
@@ -548,6 +556,7 @@ function normalizeLoadedStockItems(items) {
     const inferredCatalog = inferCatalogItemFromName(item.name || "");
     const resolvedId = item.sonnyId || inferredCatalog?.id || "";
     return {
+      ...item,
       id: item.id || crypto.randomUUID(),
       sonnyId: resolvedId,
       name: displayNameForId(resolvedId, item.name || ""),
@@ -594,7 +603,7 @@ function persistStockLocally(items) {
   const serialized = JSON.stringify(items);
   localStorage.setItem(STOCK_STORAGE_KEY, serialized);
   localStorage.setItem(STOCK_STORAGE_MIRROR_KEY, serialized);
-  localStorage.removeItem(LEGACY_SHARED_STOCK_STORAGE_KEY);
+  // Leave legacy snapshots intact as recovery copies.
 }
 
 function mergeRecoveredStock(primaryItems, recoveredItems) {
@@ -615,12 +624,11 @@ function mergeRecoveredStock(primaryItems, recoveredItems) {
 }
 
 function loadStock() {
-  const saved = loadSavedJson(STOCK_STORAGE_KEY);
+  const saved = window.SONNY_STOCK_STORE.load(localStorage);
   const mirrored = loadSavedJson(STOCK_STORAGE_MIRROR_KEY);
   const legacySaved = loadSavedJson(LEGACY_SHARED_STOCK_STORAGE_KEY);
   const recoveredTransfers = loadShipmentRecoveryQueue();
-  const candidates = [saved, mirrored, legacySaved].filter(Array.isArray);
-  const source = candidates.sort((a, b) => b.length - a.length)[0] || null;
+  const source = saved;
 
   if (Array.isArray(source)) {
     const normalized = normalizeLoadedStockItems(source);
@@ -777,6 +785,7 @@ function savePriceHistory() {
 
 function saveStock() {
   persistStockLocally(stock);
+  scheduleStockCloudSync();
   setStockSaveState("saved", "Stock changes are saved on this device.");
 }
 
@@ -812,6 +821,7 @@ function saveFundTransactions() {
 
 function hasSupabaseConfig() {
   return Boolean(
+    supabaseConfig?.enabled !== false &&
     supabaseConfig &&
       typeof supabaseConfig.url === "string" &&
       supabaseConfig.url &&
@@ -989,44 +999,34 @@ function scheduleActivityCloudSync() {
 }
 
 async function replaceCloudTable(table, rows) {
-  const { error: deleteError } = await stockAuthState.client
-    .from(table)
-    .delete()
-    .eq("user_id", stockAuthState.user.id);
-  if (deleteError) {
-    throw deleteError;
+  if (rows.length) {
+    const {error} = await stockAuthState.client.from(table).upsert(rows, {onConflict: "id"});
+    if (error) throw error;
   }
-
-  if (!rows.length) {
-    return;
-  }
-
-  const { error: insertError } = await stockAuthState.client
-    .from(table)
-    .insert(rows);
-  if (insertError) {
-    throw insertError;
-  }
+  // Retire only known records after a successful upload, never wipe a table first.
+  // Fund/activity reconciliation is separate from the stock snapshot.
 }
 
 async function syncStockToCloud() {
-  if (!stockAuthState.client || !stockAuthState.user || stockAuthState.hydrating) {
-    return;
-  }
-  stockAuthState.syncing = true;
-  renderStockAuthState();
+  if (!stockAuthState.client || !stockAuthState.user || stockAuthState.hydrating) return false;
+  if (stockAuthState.syncing) { scheduleStockCloudSync(); return false; }
+  const userId = stockAuthState.user.id;
+  const submitted = window.SONNY_SAFE_SYNC.clone(stock);
+  stockAuthState.syncing = true; renderStockAuthState();
   try {
-    await replaceCloudTable("stock_items", buildStockRows());
+    const result = await getStockProfileSession().save(submitted);
+    if (stockAuthState.user?.id !== userId) return false;
+    stock = normalizeLoadedStockItems(window.SONNY_SAFE_SYNC.mergeRecords(submitted, stock, result.stock));
+    persistStockLocally(stock); render();
+    if (!window.SONNY_SAFE_SYNC.equal(stock, result.stock)) scheduleStockCloudSync();
     setStockAuthFeedback("Stock sync is up to date.");
     setStockSaveState("saved", "Saved stock changes to your cloud account.");
+    return true;
   } catch (error) {
-    console.error("Failed to sync stock to Supabase", error);
-    setStockAuthFeedback("Stock sync hit a snag. Try syncing again in a moment.");
-    setStockSaveState("error", "Stock sync hit a snag. Your changes may not be backed up yet.");
-  } finally {
-    stockAuthState.syncing = false;
-    renderStockAuthState();
-  }
+    console.error("Stock sync failed", error);
+    const message = error.code === "SYNC_CONFLICT" ? error.message : "Stock sync failed. Your device copy is preserved; reconnect and retry.";
+    setStockAuthFeedback(message); setStockSaveState("error", message); return false;
+  } finally { stockAuthState.syncing = false; renderStockAuthState(); }
 }
 
 async function syncFundToCloud() {
@@ -1073,6 +1073,7 @@ async function syncStockFundAndActivityToCloud() {
   if (!stockAuthState.user) {
     return;
   }
+  if (!await syncStockToCloud()) return;
   stockAuthState.syncing = true;
   renderStockAuthState();
   try {
@@ -1098,15 +1099,19 @@ async function hydrateStockAndFundFromCloud() {
     return;
   }
 
+  if (stockAuthState.hydrating) return;
   stockAuthState.hydrating = true;
+  // Keep device copies before loading account data.
+  localStorage.setItem("sonny-stock-pre-cloud-recovery-v1", JSON.stringify(stock));
   try {
+    const shared = await getStockProfileSession().load();
     const [
       { data: stockRows, error: stockError },
       { data: fundRows, error: fundError },
       { data: activityRows, error: activityError },
     ] = await Promise.all([
-      stockAuthState.client.from("stock_items").select("id,sonny_id,name,series,quantity,status,just_trading,price,sold_history,created_at").eq("user_id", stockAuthState.user.id),
-      stockAuthState.client.from("fund_transactions").select("id,label,amount,type,date").eq("user_id", stockAuthState.user.id),
+      Promise.resolve({data: shared.stock, error: null}),
+      stockAuthState.client.from("fund_transactions").select("id,label,amount,amount_mode,sonny_ids,figure_price,figure_prices_by_id,shipping,person_name,paid_via,sent_to_real_fund,type,date").eq("user_id", stockAuthState.user.id),
       stockAuthState.client.from("activity_log").select("id,kind,title,detail,metadata,created_at").eq("user_id", stockAuthState.user.id).order("created_at", { ascending: false }),
     ]);
 
@@ -1114,29 +1119,11 @@ async function hydrateStockAndFundFromCloud() {
     if (fundError) throw fundError;
     if (activityError) throw activityError;
 
-    if ((stockRows && stockRows.length) || (fundRows && fundRows.length) || (activityRows && activityRows.length)) {
-      stock = (stockRows || []).map((item) => ({
-        id: item.id || crypto.randomUUID(),
-        sonnyId: item.sonny_id || "",
-        name: displayNameForId(item.sonny_id || "", item.name || ""),
-        series: displaySeriesForId(item.sonny_id || "", item.series || ""),
-        quantity: Math.max(1, Number(item.quantity) || 1),
-        status: normalizeStockStatus(item.status, Boolean(item.just_trading)),
-        justTrading: Boolean(item.just_trading),
-        price: Number(item.price) || 0,
-        soldHistory: Array.isArray(item.sold_history)
-          ? item.sold_history.map((entry) => ({
-            id: entry.id || crypto.randomUUID(),
-            buyer: String(entry.buyer || "").trim(),
-            amount: Number.isFinite(Number(entry.amount)) ? Number(entry.amount) : null,
-            quantity: Math.max(1, Number(entry.quantity) || 1),
-            createdAt: entry.createdAt || new Date().toISOString(),
-          }))
-          : [],
-        createdAt: item.created_at || new Date().toISOString(),
-      }));
+    if (shared || (fundRows && fundRows.length) || (activityRows && activityRows.length)) {
+      if (shared.stock.length || shared.settings.stockSyncVersion) stock = normalizeLoadedStockItems(shared.stock);
+      persistStockLocally(stock);
 
-      fundTransactions = (fundRows || []).map((item) => ({
+      if (fundRows?.length) fundTransactions = (fundRows || []).map((item) => ({
         id: item.id || crypto.randomUUID(),
         label: item.label || "",
         amount: Number(item.amount) || 0,
@@ -1164,8 +1151,8 @@ async function hydrateStockAndFundFromCloud() {
         saveActivityLog();
       }
 
-      localStorage.removeItem(STOCK_STORAGE_KEY);
-      localStorage.removeItem(FUND_STORAGE_KEY);
+      persistStockLocally(stock);
+      if (fundRows?.length) localStorage.setItem(FUND_STORAGE_KEY, JSON.stringify(fundTransactions));
       syncPriceHistoryFromCurrentStock();
       render();
       setStockAuthFeedback("Loaded your saved stock, fund, and activity from the cloud.");
@@ -1177,7 +1164,7 @@ async function hydrateStockAndFundFromCloud() {
     }
   } catch (error) {
     console.error("Failed to hydrate stock, fund, and activity from Supabase", error);
-    setStockAuthFeedback("Could not load cloud stock, fund, and activity yet.");
+    setStockAuthFeedback(error.code === "SYNC_CONFLICT" ? error.message : "Could not load cloud stock, fund, and activity yet. Your device data is preserved.");
     setStockSaveState("error", "Could not load cloud stock, fund, and activity yet. You can keep using this device and try again.");
   } finally {
     stockAuthState.hydrating = false;
@@ -1311,11 +1298,13 @@ async function initializeStockSupabaseAuth() {
     renderStockAuthState();
 
     if ((event === "SIGNED_IN" || event === "TOKEN_REFRESHED") && stockAuthState.user) {
-      await hydrateStockAndFundFromCloud();
+      if (!getStockProfileSession().base && !stockAuthState.hydrating) window.setTimeout(() => hydrateStockAndFundFromCloud(), 0);
       scheduleStockSessionChecks();
     }
 
     if (event === "SIGNED_OUT") {
+      stockProfileSession = null;
+      window.clearTimeout(stockAuthState.stockTimer);
       window.clearTimeout(stockAuthState.sessionCheckTimer);
       stockAuthState.syncing = false;
       stockAuthState.hydrating = false;

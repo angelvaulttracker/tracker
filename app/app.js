@@ -1,13 +1,26 @@
 const STORAGE_KEY = "sonny-angel-tracker-progress-v1";
 const SETTINGS_STORAGE_KEY = "sonny-angel-tracker-settings-v1";
 const RECOVERY_STORAGE_KEY = "sonny-angel-tracker-recovery-v1";
-const STOCK_STORAGE_KEY = "sonny-stock-shelf-v1";
+const STOCK_STORAGE_KEY = window.SONNY_STOCK_STORE.KEY;
 const TRACKER_STOCK_SEARCH_KEY = "tracker-stock-search-v1";
 const TRACKER_STOCK_STATUS_KEY = "tracker-stock-status-v1";
 const TRACKER_STOCK_SORT_KEY = "tracker-stock-sort-v1";
 const TRACKER_STOCK_DISPLAY_KEY = "tracker-stock-display-v1";
 const TRACKER_STOCK_DENSITY_KEY = "tracker-stock-density-v1";
 const cloudProgress = window.SONNY_CLOUD_PROGRESS;
+let trackerCloudSessions = null;
+function getTrackerCloudSessions() {
+  if (!authState.user || !authState.client) throw new Error("Sign in before syncing.");
+  if (!trackerCloudSessions || trackerCloudSessions.userId !== authState.user.id) {
+    trackerCloudSessions = {
+      userId: authState.user.id,
+      profile: new window.SONNY_SAFE_SYNC.ProfileSession(authState.client, authState.user),
+      progress: new window.SONNY_SAFE_SYNC.ProgressSession(authState.client, authState.user, cloudProgress),
+    };
+  }
+  return trackerCloudSessions;
+}
+
 
 const ANALYTICS_SESSION_KEY = "sonny-site-analytics-session-v1";
 
@@ -614,6 +627,8 @@ let insightsPinnedSeries = "";
 let activeOwnedCounterId = null;
 let expandedInsightLists = new Set();
 let activeCollectedDetailId = null;
+let collectedDetailReturnFocus = null;
+let collectedDetailReturnKey = null;
 let activeCollectedCopyIndexes = {};
 let supportPanelMode = "bug_report";
 let supportPanelRequestedItem = null;
@@ -1206,63 +1221,29 @@ function hasMeaningfulStockState(stockItems) {
   return Array.isArray(stockItems) && stockItems.length > 0;
 }
 
-async function syncProfileStateToCloud(options = {}) {
-  const { allowMissingColumns = false } = options;
-  if (!authState.client || !authState.user) {
-    return;
-  }
-
-  const { error } = await authState.client.from("profiles").upsert({
-    id: authState.user.id,
-    email: authState.user.email || null,
-    tracker_settings: buildCloudSettingsPayload(),
-    stock_state: loadLocalStockItems(),
-    updated_at: new Date().toISOString(),
-  });
-
-  if (error) {
-    if (allowMissingColumns && isMissingProfileStateColumnError(error)) {
-      console.warn("Supabase profiles table is missing tracker_settings/stock_state columns; skipping profile state sync.", error);
-      return;
-    }
-    throw error;
-  }
+async function syncProfileStateToCloud() {
+  const session = getTrackerCloudSessions().profile;
+  const submitted = loadLocalStockItems();
+  const result = await session.save(submitted, buildCloudSettingsPayload());
+  const current = loadLocalStockItems();
+  const merged = window.SONNY_SAFE_SYNC.mergeRecords(submitted, current, result.stock);
+  localStorage.setItem(STOCK_STORAGE_KEY, JSON.stringify(merged));
 }
 
-async function loadProfileStateFromCloud(options = {}) {
-  const { allowMissingColumns = false } = options;
-  if (!authState.client || !authState.user) {
-    return { trackerSettings: null, stockState: null };
-  }
-
-  const { data, error } = await authState.client
-    .from("profiles")
-    .select("tracker_settings,stock_state")
-    .eq("id", authState.user.id)
-    .maybeSingle();
-
-  if (error) {
-    if (allowMissingColumns && isMissingProfileStateColumnError(error)) {
-      console.warn("Supabase profiles table is missing tracker_settings/stock_state columns; skipping profile state hydrate.", error);
-      return { trackerSettings: null, stockState: null };
-    }
-    throw error;
-  }
-
-  return {
-    trackerSettings: data?.tracker_settings || null,
-    stockState: Array.isArray(data?.stock_state) ? data.stock_state : null,
-  };
+async function loadProfileStateFromCloud() {
+  const result = await getTrackerCloudSessions().profile.load();
+  return {trackerSettings: result.settings, stockState: result.stock};
 }
 
 function loadLocalStockItems() {
   try {
-    const saved = JSON.parse(localStorage.getItem(STOCK_STORAGE_KEY) || "null");
+    const saved = window.SONNY_STOCK_STORE.load(localStorage);
     if (!Array.isArray(saved)) {
       return [];
     }
 
     return saved.map((item) => ({
+      ...item,
       id: item.id || crypto.randomUUID(),
       sonnyId: item.sonnyId || "",
       name: item.name || "",
@@ -2186,9 +2167,15 @@ function closeCollectedDetailModal() {
   if (!collectedDetailModalShell) {
     return;
   }
+  if (collectedDetailModalShell.hidden) return;
   collectedDetailModalShell.hidden = true;
   activeCollectedDetailId = null;
   document.body.classList.remove("modal-open");
+  const target = collectedDetailReturnFocus;
+  collectedDetailReturnFocus = null;
+  const fallback = [...collectedGrid.querySelectorAll("[data-id]")].find(tile => tile.dataset.id === collectedDetailReturnKey)?.querySelector("button");
+  collectedDetailReturnKey = null;
+  (target?.isConnected ? target : fallback)?.focus({preventScroll: true});
 }
 
 function openCollectedDetailModal(item, copyIndex = getActiveCollectedCopyIndex(item.id)) {
@@ -2201,6 +2188,11 @@ function openCollectedDetailModal(item, copyIndex = getActiveCollectedCopyIndex(
     series: displaySeries(item),
   });
 
+  const wasOpen = !collectedDetailModalShell.hidden;
+  if (!wasOpen) {
+    collectedDetailReturnFocus = document.activeElement;
+    collectedDetailReturnKey = collectedDetailReturnFocus?.closest?.("[data-id]")?.dataset.id;
+  }
   activeCollectedDetailId = item.id;
   setActiveCollectedCopyIndex(item.id, copyIndex);
   const detail = getOwnedDetail(item.id, copyIndex);
@@ -2262,10 +2254,28 @@ function openCollectedDetailModal(item, copyIndex = getActiveCollectedCopyIndex(
   updateCollectedConditionUi(detail.condition || "");
   applyCollectedFieldVisibility();
   updateCollectedDetailModeUi(detail.acquiredBy || "purchased");
+  renderCollectedDetailActions(item);
+  if (!wasOpen) window.setTimeout(() => collectedDetailCloseButton?.focus({preventScroll: true}), 0);
 }
 
-function shouldUseCollectedMobileDetailModal() {
-  return window.matchMedia("(max-width: 640px)").matches;
+function renderCollectedDetailActions(item) {
+  const host = document.querySelector("#collected-detail-actions");
+  if (!host) return;
+  host.replaceChildren();
+  const nav = buildCollectedCopyNavigator(item);
+  if (nav) host.append(nav);
+  host.append(buildCollectedQuantityControl(item), buildCollectedTransferButton(item, getActiveCollectedCopyIndex(item.id)));
+}
+
+function refreshOpenCollectedDetail() {
+  if (!activeCollectedDetailId || collectedDetailModalShell?.hidden) return;
+  const item = sonnies.find(item => item.id === activeCollectedDetailId);
+  if (!item || getStatus(item.id) !== "have") {closeCollectedDetailModal(); return;}
+  openCollectedDetailModal(item, getActiveCollectedCopyIndex(item.id));
+}
+
+function shouldUseCollectedDetailModal() {
+  return true;
 }
 
 function isCollectedEntryExpanded(item, key = item.id) {
@@ -2444,61 +2454,40 @@ async function ensureProfileRow() {
 }
 
 async function syncProgressToCloud() {
-  if (!authState.client || !authState.user || authState.hydrating) {
-    return false;
-  }
-
+  if (!authState.client || !authState.user || authState.hydrating) return false;
+  if (authState.syncing) { scheduleCloudProgressSync(); return false; }
+  const userId = authState.user.id;
+  const submitted = window.SONNY_SAFE_SYNC.clone(progress);
   authState.syncing = true;
   renderAuthState();
-
-  const { rows, emptyIds } = buildCloudRowsFromProgress();
-
   try {
-    await ensureProfileRow();
-
-    if (rows.length) {
-      const { error } = await authState.client
-        .from("collection_progress")
-        .upsert(rows, { onConflict: "user_id,sonny_id" });
-      if (error) {
-        throw error;
-      }
-    }
-
-    if (emptyIds.length) {
-      const { error } = await authState.client
-        .from("collection_progress")
-        .delete()
-        .eq("user_id", authState.user.id)
-        .in("sonny_id", emptyIds);
-      if (error) {
-        throw error;
-      }
-    }
-
-    await syncProfileStateToCloud({ allowMissingColumns: true });
-
+    const sessions = getTrackerCloudSessions();
+    const saved = await sessions.progress.save(submitted);
+    if (authState.user?.id !== userId) return false;
+    progress = window.SONNY_SAFE_SYNC.merge(submitted, progress, saved, "this Sonny");
     localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
-    clearRecoveryProgress();
-    authState.cloudItemCount = rows.length;
-    authState.cloudLoadState = rows.length ? "loaded" : "empty";
+    await syncProfileStateToCloud();
+    if (authState.user?.id !== userId) return false;
+    const pending = !window.SONNY_SAFE_SYNC.equal(progress, saved);
+    if (!pending) clearRecoveryProgress();
+    authState.cloudItemCount = Object.keys(saved).length;
+    authState.cloudLoadState = authState.cloudItemCount ? "loaded" : "empty";
     authState.lastSuccessfulSyncAt = new Date().toISOString();
-    setAuthFeedback("Cloud sync is up to date.");
-    setSaveState("saved", "Saved to your cloud account. Your tracker should load the same way on any signed-in device.");
+    applyFilters();
+    setAuthFeedback(pending ? "Saving your latest changes..." : "Cloud sync is up to date.");
+    setSaveState(pending ? "syncing" : "saved", pending ? "Saving your latest changes..." : "Saved to your cloud account.");
+    if (pending) scheduleCloudProgressSync();
     return true;
   } catch (error) {
     console.error("Failed to sync tracker progress to Supabase", error);
-    if (isSessionError(error)) {
-      await handleExpiredSession("saving to the cloud");
-      return false;
-    }
+    if (authState.user?.id !== userId) return false;
+    if (isSessionError(error)) { await handleExpiredSession("saving to the cloud"); return false; }
     authState.cloudLoadState = "error";
-    setAuthFeedback("Cloud sync hit a snag. Your changes are still in memory, so try syncing again.");
-    setSaveState("error", "Cloud sync hit a snag. Your latest changes are still on screen, but they may not be backed up yet.");
+    const message = error.code === "SYNC_CONFLICT" ? error.message : "Cloud sync failed. Your changes are saved on this device; reconnect and try again.";
+    setAuthFeedback(message); setSaveState("error", message);
     return false;
   } finally {
-    authState.syncing = false;
-    renderAuthState();
+    authState.syncing = false; renderAuthState();
   }
 }
 
@@ -2522,28 +2511,20 @@ async function hydrateProgressFromCloud() {
 
   try {
     const localProgress = loadProgress();
+    if (hasMeaningfulProgress(localProgress)) localStorage.setItem("sonny-tracker-pre-cloud-recovery-v1", JSON.stringify(localProgress));
     const recoveryProgress = loadRecoveryProgress();
     const inMemoryProgress = progress;
     const hasLocalProgress = hasMeaningfulProgress(localProgress);
     const hasRecoveryProgress = hasMeaningfulProgress(recoveryProgress);
     const hasInMemoryProgress = hasMeaningfulProgress(inMemoryProgress);
-    const { data, error } = await authState.client
-      .from("collection_progress")
-      .select("sonny_id,status,notes,wishlist_rank,collected_at,wishlist_added_at,progress_data")
-      .eq("user_id", authState.user.id);
-
-    if (error) {
-      throw error;
-    }
-
+    const sessions = getTrackerCloudSessions();
+    const cloudProgress = await sessions.progress.load();
     const { trackerSettings: cloudTrackerSettings, stockState: cloudStockState } =
-      await loadProfileStateFromCloud({ allowMissingColumns: true });
-
-    const cloudProgress = buildProgressFromCloudRows(data || []);
+      await loadProfileStateFromCloud();
     const hasCloudProgress = Object.keys(cloudProgress).length > 0;
     const hasCloudSettings = hasMeaningfulCloudSettings(cloudTrackerSettings);
     const hasCloudStock = hasMeaningfulStockState(cloudStockState);
-    authState.cloudItemCount = (data || []).length;
+    authState.cloudItemCount = Object.keys(cloudProgress).length;
     authState.cloudLoadState = hasCloudProgress ? "loaded" : "empty";
     authState.lastSuccessfulSyncAt = new Date().toISOString();
     const fallbackProgress = hasRecoveryProgress
@@ -2564,7 +2545,7 @@ async function hydrateProgressFromCloud() {
         ? normalizeSettingsSnapshot({ ...localSettings, ...cloudTrackerSettings })
         : normalizeSettingsSnapshot(localSettings);
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
-      if (hasCloudStock) {
+      if (Array.isArray(cloudStockState)) {
         localStorage.setItem(STOCK_STORAGE_KEY, JSON.stringify(normalizeStockItemsSnapshot(cloudStockState)));
       } else if (hasMeaningfulStockState(localStockState)) {
         localStorage.setItem(STOCK_STORAGE_KEY, JSON.stringify(normalizeStockItemsSnapshot(localStockState)));
@@ -2572,9 +2553,8 @@ async function hydrateProgressFromCloud() {
       applyFilters();
       setAuthFeedback("Your cloud tracker was empty, so this device's saved progress was restored and is being saved back to your account now.");
       setSaveState("syncing", "Restoring this device's tracker progress to your cloud account.");
+      authState.hydrating = false;
       await syncProgressToCloud();
-      setAuthFeedback("This device's tracker progress was restored to your cloud account.");
-      setSaveState("saved", "Restored this device's tracker progress to your cloud account.");
       return;
     }
 
@@ -2583,7 +2563,7 @@ async function hydrateProgressFromCloud() {
       ? normalizeSettingsSnapshot({ ...localSettings, ...cloudTrackerSettings })
       : normalizeSettingsSnapshot(localSettings);
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
-    if (hasCloudStock) {
+    if (Array.isArray(cloudStockState)) {
       localStorage.setItem(STOCK_STORAGE_KEY, JSON.stringify(normalizeStockItemsSnapshot(cloudStockState)));
     }
     if (hasCloudProgress) {
@@ -2607,7 +2587,7 @@ async function hydrateProgressFromCloud() {
       return;
     }
     authState.cloudLoadState = "error";
-    setAuthFeedback("Could not load cloud progress yet. You can try syncing again in a moment.");
+    setAuthFeedback(error.code === "SYNC_CONFLICT" ? error.message : "Could not load cloud progress yet. Your device copy is preserved.");
     setSaveState("error", "Could not load cloud progress yet. You can keep browsing and try syncing again in a moment.");
   } finally {
     authState.hydrating = false;
@@ -2694,12 +2674,16 @@ async function initializeSupabaseAuth() {
     if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") {
       if (authState.user) {
         closeAccountModal();
-        await hydrateProgressFromCloud();
+        if (!getTrackerCloudSessions().progress.base && !authState.hydrating) {
+          window.setTimeout(() => hydrateProgressFromCloud(), 0);
+        }
         scheduleSessionChecks();
       }
     }
 
     if (event === "SIGNED_OUT") {
+      trackerCloudSessions = null;
+      window.clearTimeout(authState.syncTimer);
       window.clearTimeout(authState.sessionCheckTimer);
       if (authState.sessionExpired) {
         const recoveryProgress = loadRecoveryProgress();
@@ -6698,6 +6682,7 @@ function moveCollectedItemToStock(item, copyIndex = getActiveCollectedCopyIndex(
     series: displaySeries(item),
   });
 
+  const transferredDetail = JSON.parse(JSON.stringify(getOwnedDetail(item.id, copyIndex)));
   const stockItems = loadLocalStockItems();
   const matchingStockItem = stockItems.find((stockItem) => {
     return (
@@ -6710,6 +6695,7 @@ function moveCollectedItemToStock(item, copyIndex = getActiveCollectedCopyIndex(
 
   if (matchingStockItem) {
     matchingStockItem.quantity = Math.max(1, Number(matchingStockItem.quantity || 1) + 1);
+    matchingStockItem.collectionCopies = [...(matchingStockItem.collectionCopies || []), transferredDetail];
   } else {
     stockItems.unshift({
       id: crypto.randomUUID(),
@@ -6717,6 +6703,7 @@ function moveCollectedItemToStock(item, copyIndex = getActiveCollectedCopyIndex(
       name: getCatalogName(item),
       series: displaySeries(item),
       quantity: 1,
+      collectionCopies: [transferredDetail],
       status: "available",
       justTrading: false,
       price: 0,
@@ -6747,6 +6734,7 @@ function moveCollectedItemToStock(item, copyIndex = getActiveCollectedCopyIndex(
 
   setActiveCollectedCopyIndex(item.id, Math.max(0, Math.min(safeIndex, nextDetails.length - 1)));
 
+  closeCollectedDetailModal();
   saveProgress();
   setSaveState("saved", `${displayName(item)} was moved to your stock shelf.`);
   applyFilters();
@@ -6768,13 +6756,16 @@ function sendStockItemBackToCollectionInTracker(stockItemId) {
   const current = progress[stockItem.sonnyId] && typeof progress[stockItem.sonnyId] === "object"
     ? progress[stockItem.sonnyId]
     : {};
-  const nextOwnedCount = getOwnedCount(stockItem.sonnyId) + 1;
+  const {detail: returnedDetail, remaining} = window.SONNY_STOCK_STORE.takeCopy(stockItem, createBlankOwnedDetail());
+  const nextOwnedDetails = [...getOwnedDetails(stockItem.sonnyId), returnedDetail];
+  const nextOwnedCount = nextOwnedDetails.length;
 
   progress[stockItem.sonnyId] = {
     ...current,
     status: "have",
     collectedAt: current.collectedAt || new Date().toISOString(),
     ownedCount: nextOwnedCount,
+    ownedDetails: nextOwnedDetails,
   };
 
   const nextStockItems = Number(stockItem.quantity || 1) > 1
@@ -6785,6 +6776,7 @@ function sendStockItemBackToCollectionInTracker(stockItemId) {
         return {
           ...item,
           quantity: Math.max(1, Number(item.quantity || 1) - 1),
+          collectionCopies: remaining,
         };
       })
     : stockItems.filter((item) => item.id !== stockItemId);
@@ -7751,7 +7743,7 @@ function renderCollected(items) {
   const shelfDensity = settings.collectedShelfDensity || "4";
   const armyThreshold = Math.max(2, Number(settings.collectedArmyThreshold || "2"));
   const showMultipleSeparate = Boolean(settings.collectedShowMultipleSeparate);
-  const useCollectedMobileModal = shouldUseCollectedMobileDetailModal();
+  const useCollectedMobileModal = shouldUseCollectedDetailModal();
   const collected = items.filter((item) => getStatus(item.id) === "have");
   const filtered = collected.filter((item) => {
     const matchesSearch = !search || getCollectedSearchText(item).includes(search);
@@ -8048,11 +8040,13 @@ function buildCollectedCopyNavigator(item) {
   prev.className = "collected-copy-nav-button";
   prev.type = "button";
   prev.textContent = "←";
+  prev.setAttribute("aria-label", `Previous copy of ${displayName(item)}`);
   prev.disabled = currentIndex <= 0;
   prev.addEventListener("click", (event) => {
     event.stopPropagation();
     setActiveCollectedCopyIndex(item.id, currentIndex - 1);
     renderCollected(sonnies);
+    refreshOpenCollectedDetail();
   });
 
   const label = document.createElement("span");
@@ -8063,11 +8057,13 @@ function buildCollectedCopyNavigator(item) {
   next.className = "collected-copy-nav-button";
   next.type = "button";
   next.textContent = "→";
+  next.setAttribute("aria-label", `Next copy of ${displayName(item)}`);
   next.disabled = currentIndex >= ownedCount - 1;
   next.addEventListener("click", (event) => {
     event.stopPropagation();
     setActiveCollectedCopyIndex(item.id, currentIndex + 1);
     renderCollected(sonnies);
+    refreshOpenCollectedDetail();
   });
 
   nav.append(prev, label, next);
@@ -8110,6 +8106,7 @@ function buildCollectedQuantityControl(item) {
     }
     setActiveCollectedCopyIndex(item.id, Math.max(0, Math.min(getActiveCollectedCopyIndex(item.id), nextCount - 1)));
     applyFilters();
+    refreshOpenCollectedDetail();
   });
 
   const value = document.createElement("span");
@@ -8120,10 +8117,12 @@ function buildCollectedQuantityControl(item) {
   increase.className = "collected-quantity-button";
   increase.type = "button";
   increase.textContent = "+";
+  increase.setAttribute("aria-label", `Increase quantity of ${displayName(item)}`);
   increase.addEventListener("click", (event) => {
     event.stopPropagation();
     saveOwnedCount(item.id, ownedCount + 1);
     renderCollected(sonnies);
+    refreshOpenCollectedDetail();
   });
 
   control.append(decrease, value, increase);
@@ -8174,7 +8173,7 @@ function renderCollectedCompact(entries) {
       if (event.target.closest(".collected-notes") || event.target.closest("button")) {
         return;
       }
-      if (shouldUseCollectedMobileDetailModal()) {
+      if (shouldUseCollectedDetailModal()) {
         openCollectedDetailModal(item, copyIndex);
         return;
       }
@@ -8218,7 +8217,7 @@ function renderCollectedCompact(entries) {
     const toggle = document.createElement("button");
     toggle.className = "collected-open-button";
     toggle.type = "button";
-    if (shouldUseCollectedMobileDetailModal()) {
+    if (shouldUseCollectedDetailModal()) {
       toggle.textContent = "Open details";
       toggle.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -8317,15 +8316,18 @@ function renderCollectedShelfBySeries(entries) {
         if (event.target.closest(".collected-notes") || event.target.closest("button")) {
           return;
         }
-        if (shouldUseCollectedMobileDetailModal()) {
+        if (shouldUseCollectedDetailModal()) {
           openCollectedDetailModal(item, copyIndex);
           return;
         }
         toggleCollectedEntryExpansion(item, key);
       });
 
-      const figure = document.createElement("div");
+      const figure = document.createElement("button");
       figure.className = "collected-shelf-figure";
+    figure.type = "button";
+    figure.setAttribute("aria-label", `Open details for ${getCollectedCopyName(item, copyIndex)}`);
+    figure.addEventListener("click", event => { event.stopPropagation(); openCollectedDetailModal(item, copyIndex); });
 
       const art = document.createElement("div");
       art.className = "collected-shelf-art collected-shelf-figure-art";
@@ -8394,15 +8396,18 @@ function renderCollectedMinimalist(entries) {
       if (event.target.closest(".collected-notes") || event.target.closest("button")) {
         return;
       }
-      if (shouldUseCollectedMobileDetailModal()) {
+      if (shouldUseCollectedDetailModal()) {
         openCollectedDetailModal(item, copyIndex);
         return;
       }
       toggleCollectedEntryExpansion(item, key);
     });
 
-    const figure = document.createElement("div");
+    const figure = document.createElement("button");
     figure.className = "collected-minimal-figure";
+    figure.type = "button";
+    figure.setAttribute("aria-label", `Open details for ${getCollectedCopyName(item, copyIndex)}`);
+    figure.addEventListener("click", event => { event.stopPropagation(); openCollectedDetailModal(item, copyIndex); });
 
     const art = document.createElement("div");
     art.className = "collected-minimal-art";
@@ -8489,7 +8494,7 @@ function renderCollectedArmies(items, threshold) {
           if (event.target.closest(".collected-notes") || event.target.closest("button")) {
             return;
           }
-          if (shouldUseCollectedMobileDetailModal()) {
+          if (shouldUseCollectedDetailModal()) {
             openCollectedDetailModal(currentItem, copyIndex);
             return;
           }
@@ -8497,8 +8502,11 @@ function renderCollectedArmies(items, threshold) {
           toggleCollectedEntryExpansion(currentItem, key);
         });
 
-        const figure = document.createElement("div");
+        const figure = document.createElement("button");
         figure.className = "collected-minimal-figure";
+    figure.type = "button";
+    figure.setAttribute("aria-label", `Open details for ${getCollectedCopyName(currentItem, copyIndex)}`);
+    figure.addEventListener("click", event => { event.stopPropagation(); openCollectedDetailModal(currentItem, copyIndex); });
 
         const art = document.createElement("div");
         art.className = "collected-minimal-art";
@@ -8575,7 +8583,7 @@ function renderCollectedArmiesShelf(items, threshold) {
           if (event.target.closest(".collected-notes") || event.target.closest("button")) {
             return;
           }
-          if (shouldUseCollectedMobileDetailModal()) {
+          if (shouldUseCollectedDetailModal()) {
             openCollectedDetailModal(currentItem, copyIndex);
             return;
           }
@@ -8583,8 +8591,11 @@ function renderCollectedArmiesShelf(items, threshold) {
           toggleCollectedEntryExpansion(currentItem, key);
         });
 
-        const figure = document.createElement("div");
+        const figure = document.createElement("button");
         figure.className = "collected-shelf-figure";
+    figure.type = "button";
+    figure.setAttribute("aria-label", `Open details for ${getCollectedCopyName(currentItem, copyIndex)}`);
+    figure.addEventListener("click", event => { event.stopPropagation(); openCollectedDetailModal(currentItem, copyIndex); });
 
         const art = document.createElement("div");
         art.className = "collected-shelf-art collected-shelf-figure-art";
@@ -8650,6 +8661,8 @@ function switchView(view) {
     wishlistImmersedForced = false;
     setWishlistControlsOpen(false);
   }
+  if (view === "tracker" && previousView !== view) applyFilters();
+  else renderActiveView();
   viewTabs.forEach((tab) => {
     tab.classList.toggle("is-active", tab.dataset.view === view);
   });
@@ -8778,6 +8791,15 @@ function switchSettingsView(view) {
   });
 }
 
+function renderActiveView(trackerItems = getVisibleTrackerItems(sonnies)) {
+  const view = settings.activeView || "tracker";
+  if (view === "insights") { renderInsights(trackerItems); renderSeriesBrowser(trackerItems); }
+  if (view === "wishlist") renderWishlist();
+  if (view === "collected") { updateCollectedSeriesFilter(sonnies); renderCollected(sonnies); }
+  if (view === "settings") renderSettings();
+  if (view === "stock") renderStockPanel();
+}
+
 function applyFilters() {
   const trackerItems = getVisibleTrackerItems(sonnies);
   updateSeriesFilter(sonnies);
@@ -8821,14 +8843,9 @@ function applyFilters() {
       sorted.length === 1 ? "" : "s"
     } showing`;
   }
-  renderGrid(sorted);
   renderStats(trackerItems);
-  renderInsights(trackerItems);
-  renderSeriesBrowser(trackerItems);
-  renderWishlist();
-  updateCollectedSeriesFilter(sonnies);
-  renderCollected(sonnies);
-  renderSettings();
+  if ((settings.activeView || "tracker") === "tracker") renderGrid(sorted);
+  renderActiveView(trackerItems);
 }
 
 function buildCropStyle(item) {
@@ -8984,7 +9001,9 @@ function renderGrid(items) {
     return;
   }
 
-  items.forEach((item) => {
+  const appendBatch = (offset) => {
+  const batch = document.createDocumentFragment();
+  items.slice(offset, offset + 80).forEach((item) => {
     const fragment = template.content.cloneNode(true);
     const card = fragment.querySelector(".card");
     const crop = fragment.querySelector(".page-crop");
@@ -9062,8 +9081,25 @@ function renderGrid(items) {
     }
 
     card.dataset.id = item.id;
-    grid.append(fragment);
+    batch.append(fragment);
   });
+  grid.append(batch);
+  const shown = Math.min(offset + 80, items.length);
+  if (shown < items.length) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "tracker-load-more ghost-button";
+    more.textContent = `Show more Sonnies (${shown} of ${items.length})`;
+    more.addEventListener("click", () => {
+      more.remove(); appendBatch(shown);
+      const nextCard = grid.querySelectorAll(".card")[shown];
+      const focusTarget = nextCard?.querySelector("button, select");
+      focusTarget?.focus({preventScroll: true});
+    });
+    grid.append(more);
+  }
+  };
+  appendBatch(0);
 }
 
 async function init() {
@@ -9881,6 +9917,12 @@ document.addEventListener("click", (event) => {
   }
 });
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Tab" && collectedDetailModalShell && !collectedDetailModalShell.hidden) {
+    const controls = [...collectedDetailModalShell.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]')].filter(node => node.getClientRects().length);
+    const first = controls[0], last = controls[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first) {event.preventDefault(); last?.focus({preventScroll: true});}
+    else if (!event.shiftKey && document.activeElement === last) {event.preventDefault(); first?.focus({preventScroll: true});}
+  }
   if (event.key === "Escape") {
     if (collectedDetailModalShell && !collectedDetailModalShell.hidden) closeCollectedDetailModal();
     if (collectedSeriesFilterPanel && !collectedSeriesFilterPanel.hidden) {
