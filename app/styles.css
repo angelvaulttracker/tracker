@@ -7040,3 +7040,22 @@ body.wishlist-active.wishlist-immersed .app-header {
 }
 /* Replacing shelf cards must not re-anchor the page to a different figure. */
 .collected-panel #collected-grid { overflow-anchor: none; }
+
+/* Figure buttons retain the artwork layout and have a visible keyboard focus. */
+button.collected-minimal-figure, button.collected-shelf-figure {
+  border: 0; background: transparent; cursor: pointer; color: inherit; font: inherit;
+}
+button.collected-minimal-figure:focus-visible, button.collected-shelf-figure:focus-visible {
+  outline: 3px solid var(--sage-deep); outline-offset: 4px; border-radius: 16px;
+}
+.tracker-load-more { grid-column: 1 / -1; justify-self: center; margin: 20px; }
+
+.collected-detail-actions { display: grid; align-content: start; gap: 12px; padding: 16px; }
+.collected-detail-actions .collected-quantity-row { justify-content: space-between; }
+
+.collected-detail-actions { order: 5; width: 100%; padding: 8px 0; }
+.collected-detail-art { min-height: 220px; height: min(32vh, 280px); }
+.stock-reconciliation { max-width: 540px; padding: 24px; border: 1px solid #d8cec3; border-radius: 24px; font: inherit; }
+.stock-reconciliation p { line-height: 1.6; }
+.stock-reconciliation button { margin: 8px; padding: 12px; border-radius: 16px; cursor: pointer; }
+.stock-reconciliation::backdrop { background: rgba(35,25,20,.35); }

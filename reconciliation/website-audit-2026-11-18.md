@@ -47,3 +47,22 @@ The final four Hawaii/Halloween photos were deployed as `0eaffc0` and verified b
 - Live schema checks read zero rows. No account resets, actual user collection edits, password changes, tickets, or purchase actions were performed. Authenticated writes were tested with mocks, not a real user account. Native Safari/iOS and full accessibility navigation remain to be tested.
 
 Screenshots and the local candidate are in ignored `deliverables/site-audit/`.
+
+## Follow-up fixes — December 6, 2026
+
+Implemented against production main in `codex/website-quality-fixes` (PR #5):
+
+- Transfers carry a deep copy of each owned detail (notes, photos, acquisition costs, condition, nickname, history); duplicate copies round-trip separately. Legacy stock without details remains supported.
+- Both stock pages use one local key and `profiles.stock_state` as the cloud source. Legacy local keys and cloud stock rows remain recovery sources. Disjoint legacy records are combined; conflicting cloud quantities/prices/statuses require a visible user choice. Both original lists are retained as recovery copies.
+- Stock and collection saves use a loaded baseline, merge independent edits, and use conditional updates to detect stale writes. Same-field conflicts retain local edits and report an error. Token refresh no longer reloads over unsaved edits. Account-switch and offline paths are covered by tests.
+- Tracker cards render in batches of 80 using a document fragment, and hidden views render on entry instead of on every filter edit. Search covers the complete catalog, including cards outside the current batch.
+- Shelf figures are keyboard buttons. Details open in a dialog at all sizes, with initial focus, focus trapping, Escape close, focus return, quantity controls, copy navigation, and transfer actions. Long details no longer overlap the page footer.
+- Current and older stock backup keys are accepted on restore, including intentionally empty shelves.
+
+Verification: 43 automated tests pass on the release checkout, including two-client cloud simulations, optimistic-update races, independent and conflicting changes, offline retry, account isolation, sign-out during a save, legacy stock reconciliation, and per-copy stock round trips. JavaScript syntax and whitespace checks pass.
+
+Browser checks on Cloudflare previews cover 80-to-160 card loading, search empty-state recovery, tracker/Insights/ISO-DISO/Settings navigation, keyboard dialog opening/Escape/focus return, quantity and copy navigation, a nickname/notes transfer round trip, and immediate shared-stock updates in two tabs. Desktop and 390px mobile layouts fit the viewport; the complete figure remains visible in the dialog. No JavaScript errors were captured in these flows.
+
+Limits: cloud concurrency tests use a Supabase-compatible test double rather than writes to a real person's account. No real collection, fund, shipment, or recovery data was edited during verification. Fund/activity uploads merge uploaded IDs without delete-first replacement; full financial multi-device reconciliation is outside this stock/collection fix. Existing catalog metadata/identity warnings are not merged automatically because variants may be distinct.
+
+Proof screenshots are kept under ignored `deliverables/site-audit/` in the working project. Production deployment verification is recorded after merge.
