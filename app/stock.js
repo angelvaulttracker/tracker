@@ -1078,7 +1078,6 @@ async function syncStockFundAndActivityToCloud() {
   renderStockAuthState();
   try {
     await Promise.all([
-      replaceCloudTable("stock_items", buildStockRows()),
       replaceCloudTable("fund_transactions", buildFundRows()),
       replaceCloudTable("activity_log", buildActivityRows()),
     ]);
@@ -1100,6 +1099,7 @@ async function hydrateStockAndFundFromCloud() {
   }
 
   if (stockAuthState.hydrating) return;
+  const userId = stockAuthState.user.id;
   stockAuthState.hydrating = true;
   // Keep device copies before loading account data.
   localStorage.setItem("sonny-stock-pre-cloud-recovery-v1", JSON.stringify(stock));
@@ -1115,6 +1115,7 @@ async function hydrateStockAndFundFromCloud() {
       stockAuthState.client.from("activity_log").select("id,kind,title,detail,metadata,created_at").eq("user_id", stockAuthState.user.id).order("created_at", { ascending: false }),
     ]);
 
+    if (stockAuthState.user?.id !== userId) return;
     if (stockError) throw stockError;
     if (fundError) throw fundError;
     if (activityError) throw activityError;
@@ -1164,10 +1165,12 @@ async function hydrateStockAndFundFromCloud() {
     }
   } catch (error) {
     console.error("Failed to hydrate stock, fund, and activity from Supabase", error);
+    if (stockAuthState.user && error.legacyStockConflict) window.SONNY_SAFE_SYNC.offerStockReconciliation(error, getStockProfileSession(), hydrateStockAndFundFromCloud);
     setStockAuthFeedback(error.code === "SYNC_CONFLICT" ? error.message : "Could not load cloud stock, fund, and activity yet. Your device data is preserved.");
     setStockSaveState("error", "Could not load cloud stock, fund, and activity yet. You can keep using this device and try again.");
   } finally {
     stockAuthState.hydrating = false;
+    if (stockAuthState.user && stockAuthState.user.id !== userId) window.setTimeout(hydrateStockAndFundFromCloud, 0);
     renderStockAuthState();
   }
 }
@@ -1768,6 +1771,7 @@ function getBackupPayload() {
     data: {
       [TRACKER_PROGRESS_STORAGE_KEY]: JSON.parse(localStorage.getItem(TRACKER_PROGRESS_STORAGE_KEY) || "{}"),
       [STOCK_STORAGE_KEY]: JSON.parse(localStorage.getItem(STOCK_STORAGE_KEY) || "[]"),
+      ["sonny-stock-reconciliation-backup-v1"]: loadSavedJson("sonny-stock-reconciliation-backup-v1"),
       [STOCK_STORAGE_MIRROR_KEY]: JSON.parse(localStorage.getItem(STOCK_STORAGE_MIRROR_KEY) || "[]"),
       [FUND_STORAGE_KEY]: JSON.parse(localStorage.getItem(FUND_STORAGE_KEY) || "[]"),
       [SHIPMENT_STORAGE_KEY]: JSON.parse(localStorage.getItem(SHIPMENT_STORAGE_KEY) || "[]"),
@@ -1855,7 +1859,8 @@ function applyBackupPayload(payload) {
     localStorage.setItem(key, JSON.stringify(value));
   });
 
-  localStorage.removeItem(LEGACY_SHARED_STOCK_STORAGE_KEY);
+  const restoredStock = window.SONNY_STOCK_STORE.fromBackup(backupData);
+  if (restoredStock) persistStockLocally(restoredStock);
 }
 
 function downloadActivityLogCsv() {

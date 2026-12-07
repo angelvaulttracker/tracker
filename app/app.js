@@ -1780,6 +1780,7 @@ function buildTrackerBackupPayload() {
       [STORAGE_KEY]: progress,
       [SETTINGS_STORAGE_KEY]: settings,
       [STOCK_STORAGE_KEY]: loadLocalStockItems(),
+      stockReconciliationBackup: JSON.parse(localStorage.getItem("sonny-stock-reconciliation-backup-v1") || "null"),
     },
     summary: {
       trackedEntries: getMeaningfulProgressCount(progress),
@@ -2507,6 +2508,8 @@ async function hydrateProgressFromCloud() {
     return;
   }
 
+  if (authState.hydrating) return;
+  const userId = authState.user.id;
   authState.hydrating = true;
 
   try {
@@ -2519,8 +2522,10 @@ async function hydrateProgressFromCloud() {
     const hasInMemoryProgress = hasMeaningfulProgress(inMemoryProgress);
     const sessions = getTrackerCloudSessions();
     const cloudProgress = await sessions.progress.load();
+    if (authState.user?.id !== userId) return;
     const { trackerSettings: cloudTrackerSettings, stockState: cloudStockState } =
       await loadProfileStateFromCloud();
+    if (authState.user?.id !== userId) return;
     const hasCloudProgress = Object.keys(cloudProgress).length > 0;
     const hasCloudSettings = hasMeaningfulCloudSettings(cloudTrackerSettings);
     const hasCloudStock = hasMeaningfulStockState(cloudStockState);
@@ -2582,6 +2587,7 @@ async function hydrateProgressFromCloud() {
     );
   } catch (error) {
     console.error("Failed to hydrate tracker progress from Supabase", error);
+    if (authState.user && error.legacyStockConflict) window.SONNY_SAFE_SYNC.offerStockReconciliation(error, getTrackerCloudSessions().profile, hydrateProgressFromCloud);
     if (isSessionError(error)) {
       await handleExpiredSession("loading your tracker");
       return;
@@ -2591,6 +2597,7 @@ async function hydrateProgressFromCloud() {
     setSaveState("error", "Could not load cloud progress yet. You can keep browsing and try syncing again in a moment.");
   } finally {
     authState.hydrating = false;
+    if (authState.user && authState.user.id !== userId) window.setTimeout(hydrateProgressFromCloud, 0);
     renderAuthState();
   }
 }
@@ -2959,9 +2966,8 @@ async function restoreTrackerBackupFromFile() {
       settings = normalizeSettingsSnapshot(restoredSettings);
       saveSettings();
     }
-    if (Array.isArray(backupData[STOCK_STORAGE_KEY])) {
-      saveLocalStockItems(backupData[STOCK_STORAGE_KEY]);
-    }
+    const restoredStock = window.SONNY_STOCK_STORE.fromBackup(backupData);
+    if (restoredStock) saveLocalStockItems(restoredStock);
     progress = restoredProgress;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
     localStorage.setItem(RECOVERY_STORAGE_KEY, JSON.stringify(progress));

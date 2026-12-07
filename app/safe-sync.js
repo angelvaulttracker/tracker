@@ -44,7 +44,7 @@
       const old = result.get(item.id);
       if (!old) {result.set(item.id,item);continue;}
       for (const key of ['quantity','status','justTrading','price']) {
-        if (!equal(old[key] ?? item[key],item[key])) throw conflict('the older stock lists');
+        if (!equal(old[key] ?? item[key],item[key])) { const error=conflict('the older stock lists'); error.legacyStockConflict=true; throw error; }
       }
       result.set(item.id,{...item,...old});
     }
@@ -71,6 +71,23 @@
       }
       this.base={stock:clone(items),settings:clone(row.tracker_settings || {})};
       return clone(this.base);
+    }
+    async resolveStockSource(preference) {
+      if (!['tracker','stock-page'].includes(preference)) throw new Error('Choose a stock source.');
+      const row=await this.read(); if(!row)throw conflict('your account');
+      if(row.tracker_settings?.stockSyncVersion) return this.load();
+      const {data,error}=await this.client.from('stock_items').select('id,sonny_id,name,series,quantity,status,just_trading,price,sold_history,created_at').eq('user_id',this.user.id);
+      if(error)throw error;
+      const profile=Array.isArray(row.stock_state)?row.stock_state:[], legacy=legacyStock(data);
+      const backup={profile,legacy,createdAt:new Date().toISOString()};
+      if(typeof localStorage !== 'undefined') localStorage.setItem('sonny-stock-reconciliation-backup-v1',JSON.stringify(backup));
+      const sources=preference === 'tracker' ? [legacy,profile] : [profile,legacy];
+      const items=new Map();
+      for(const list of sources)for(const item of list)items.set(item.id,{...items.get(item.id),...item});
+      const payload={stock_state:[...items.values()],tracker_settings:{...(row.tracker_settings || {}),stockSyncVersion:1},updated_at:nextStamp(row.updated_at)};
+      const result=await this.client.from('profiles').update(payload).eq('id',this.user.id).eq('updated_at',row.updated_at).select('id');
+      if(result.error)throw result.error;if(!result.data?.length)throw conflict('your stock');
+      return this.load();
     }
     save(stock, settings) {
       const snapshot=clone({stock,settings});
@@ -129,5 +146,24 @@
       this.base=clone(merged);return clone(merged);
     }
   }
-  return {clone,equal,merge,mergeRecords,reconcileStock,legacyStock,ProfileSession,ProgressSession};
+  function offerStockReconciliation(error, session, reload) {
+    if(!error.legacyStockConflict || typeof document === 'undefined' || document.querySelector('#stock-reconciliation')) return;
+    const dialog=document.createElement('dialog');dialog.id='stock-reconciliation';dialog.className='stock-reconciliation';
+    const title=document.createElement('h2');title.textContent='Choose your stock values';
+    const copy=document.createElement('p');copy.textContent='Your tracker and stock page saved different quantities, prices, or statuses for the same items. Choose which values to keep for those items. Items found in only one list will all be kept. Original lists stay available as recovery copies.';
+    const feedback=document.createElement('p');feedback.setAttribute('role','status');
+    dialog.append(title,copy,feedback);
+    for(const [label,value] of [['Keep tracker values','tracker'],['Keep stock-page values','stock-page']]) {
+      const button=document.createElement('button');button.type='button';button.textContent=label;
+      button.addEventListener('click',async()=>{
+        const buttons=[...dialog.querySelectorAll('button')];buttons.forEach(x=>x.disabled=true);
+        feedback.textContent='Saving your choice...';
+        try {await session.resolveStockSource(value);dialog.close();dialog.remove();await reload();}
+        catch(problem){feedback.textContent=problem.message;buttons.forEach(x=>x.disabled=false);}
+      });dialog.append(button);
+    }
+    const later=document.createElement('button');later.type='button';later.textContent='Decide later';later.addEventListener('click',()=>{dialog.close();dialog.remove();});dialog.append(later);
+    document.body.append(dialog);dialog.showModal();
+  }
+  return {clone,equal,merge,mergeRecords,reconcileStock,legacyStock,ProfileSession,ProgressSession,offerStockReconciliation};
 });

@@ -33,5 +33,9 @@
     const untracked = Math.max(0, Number(item.quantity || 1) - copies.length);
     return {detail: clone(untracked ? blank : copies[0] || blank), remaining: clone(untracked ? copies : copies.slice(1))};
   }
-  return {KEY, LEGACY, load, save, takeCopy};
+  function fromBackup(data) {
+    for (const key of [KEY, ...LEGACY]) if (Array.isArray(data?.[key])) return clone(data[key]);
+    return undefined;
+  }
+  return {KEY, LEGACY, load, save, takeCopy, fromBackup};
 });

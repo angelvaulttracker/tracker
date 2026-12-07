@@ -15,3 +15,11 @@ test('legacy untracked units do not consume a transferred copy snapshot',()=>{
 test('both stock pages use a shared key and migration preserves legacy recovery records',()=>{
  const values=new Map([['sonny-stock-shelf-v1',JSON.stringify([{id:'a',quantity:1,collectionCopies:[{notes:'gift'}]}])],['sonny-stock-shelf-local-v2',JSON.stringify([{id:'b',quantity:2}])]]);const storage={getItem:k=>values.get(k) || null,setItem:(k,v)=>values.set(k,v)};assert.equal(store.load(storage).length,2);store.save(storage,[]);assert.equal(store.load(storage).length,0);assert.equal(JSON.parse(values.get('sonny-stock-shelf-v1'))[0].collectionCopies[0].notes,'gift');
 });
+test('legacy and current backups restore complete stock, including an intentionally empty shelf',()=>{
+ const detail={customPhoto:'photo',notes:'gift'};
+ for(const key of [store.KEY,...store.LEGACY]) {
+   assert.equal(store.fromBackup({[key]:[{id:'copy',collectionCopies:[detail]}]})[0].collectionCopies[0].customPhoto,'photo');
+   assert.deepEqual(store.fromBackup({[key]:[]}),[]);
+ }
+ assert.equal(store.fromBackup({}),undefined);
+});

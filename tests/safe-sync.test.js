@@ -96,3 +96,7 @@ test('saving one account cannot modify another account',async()=>{
   const db=database();db.tables.profiles.push({id:'bob',stock_state:[item('bob-copy')],tracker_settings:{stockSyncVersion:1},updated_at:'2026-01-01'});
   const a=new sync.ProfileSession(db.client,user);await a.load();await a.save([item('alice-copy')]);assert.equal(db.tables.profiles.find(x=>x.id==='bob').stock_state[0].id,'bob-copy');
 });
+test('explicit legacy reconciliation keeps disjoint records and transfers metadata',async()=>{
+  const db=database();db.tables.profiles[0].tracker_settings={};db.tables.profiles[0].stock_state=[{...item('rabbit'),collectionCopies:[{customPhoto:'photo'}]},item('tracker-only')];db.tables.stock_items=[{user_id:'alice',id:'rabbit',quantity:2,price:30,status:'available'},{user_id:'alice',id:'stock-only',quantity:1,price:5}];
+  const a=new sync.ProfileSession(db.client,user);const result=await a.resolveStockSource('stock-page');assert.equal(result.stock.length,3);assert.equal(result.stock.find(x=>x.id==='rabbit').quantity,2);assert.equal(result.stock.find(x=>x.id==='rabbit').collectionCopies[0].customPhoto,'photo');assert.equal(db.tables.stock_items.length,2);assert.equal(result.settings.stockSyncVersion,1);
+});
