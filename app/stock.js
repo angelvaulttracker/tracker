@@ -559,8 +559,8 @@ function normalizeLoadedStockItems(items) {
       ...item,
       id: item.id || crypto.randomUUID(),
       sonnyId: resolvedId,
-      name: displayNameForId(resolvedId, item.name || ""),
-      series: displaySeriesForId(resolvedId, item.series || ""),
+      name: item.name || displayNameForId(resolvedId, ""),
+      series: item.series || displaySeriesForId(resolvedId, ""),
       quantity: Math.max(1, Number(item.quantity) || 1),
       status: normalizeStockStatus(item.status, Boolean(item.justTrading)),
       justTrading: Boolean(item.justTrading),
@@ -1003,8 +1003,8 @@ async function replaceCloudTable(table, rows) {
     const {error} = await stockAuthState.client.from(table).upsert(rows, {onConflict: "id"});
     if (error) throw error;
   }
-  // Retire only known records after a successful upload, never wipe a table first.
-  // Fund/activity reconciliation is separate from the stock snapshot.
+  // Merge uploaded IDs without pruning unseen records from other devices.
+  // Fund/activity history remains separate from the shared stock snapshot.
 }
 
 async function syncStockToCloud() {
